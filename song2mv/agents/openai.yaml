@@ -1,0 +1,4 @@
+interface:
+  display_name: "Song2MV · 歌曲成片"
+  short_description: "按歌词和乐句设计故事分镜，生成原生视频并剪出带原唱的 MV"
+  default_prompt: "用 $song2mv 把这首歌做成有完整故事的 MV，保留原唱，提供歌词字幕版和逐镜审片版。"
