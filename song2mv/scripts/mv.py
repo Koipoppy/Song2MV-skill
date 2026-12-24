@@ -142,10 +142,18 @@ def load_plan(path):
         start = frame(row["at"], fps)
         if start >= end - tail or (not shots and start) or (shots and start <= shots[-1]["start_frame"]):
             raise ValueError(f"镜头 {sid} 入点错误。首镜从 0 开始，后续递增，均应位于有效画面区间")
+        n = integer(row.get("dissolve_frames", 0), "dissolve_frames")
+        if n and (not shots or n < 2):
+            raise ValueError(f"{sid} 叠化须填在后镜上，长度至少 2 帧")
         s = dict(id=sid, start_frame=start, in_frame=integer(row["in_frame"], "in_frame"),
+                 dissolve_frames=n, pre_roll=n // 2, post_roll=0,
                  image=local(row["image"]) if row.get("image") else None,
                  take=local(row["take"]), motion=str(row.get("motion", "")),
                  description=str(row.get("description", "")))
+        if s["in_frame"] < s["pre_roll"]:
+            raise ValueError(f"{sid} 叠化需要入点前至少 {s['pre_roll']} 帧，请重选 in_frame 或缩短叠化")
+        if n:
+            shots[-1]["post_roll"] = n - s["pre_roll"]
         if "seed" in row:
             s["seed"] = integer(row["seed"], "seed")
         shots.append(s)
@@ -156,10 +164,16 @@ def load_plan(path):
         s["end_frame"] = end if last else shots[i + 1]["start_frame"]
         s["frames"] = s["end_frame"] - s["start_frame"]
         s["source_frames"] = s["frames"] - (tail if last else 0)
+        # Both sides of a cut use live motion. No three-way blends or black holds.
+        incoming = s["dissolve_frames"] - s["pre_roll"]
+        outgoing = 0 if last else shots[i + 1]["pre_roll"]
+        if incoming + outgoing > s["source_frames"]:
+            raise ValueError(f"{s['id']} 叠化区间重叠或越出有效画面，请缩短叠化")
     lyrics = local(data["lyrics"]) if data.get("lyrics") else None
     return dict(root=root, title=str(data.get("title") or audio.stem), audio=audio,
                 info=info, fps=fps, width=width, height=height, end=end, black_tail=tail,
                 fade_in=fade_in, fade_out=fade_out, shots=shots, cues=read_cues(lyrics, fps, end),
+                opening=data.get("opening"),
                 font=local(data["font"]) if data.get("font") else None,
                 font_index=integer(data.get("font_index", 0), "font_index"),
                 font_size=integer(data.get("font_size", round(min(height * .065, width * .046))),
@@ -176,6 +190,8 @@ def main():
                           ("verify", "重新校验现有成片")):
         arg = sub.add_parser(name, help=message)
         arg.add_argument("plan", type=Path)
+        if name == "check":
+            arg.add_argument("--scan", action="store_true", help="逐镜报告亮度、相邻帧变化与最大变化位置")
         if name in ("render", "verify"):
             arg.add_argument("--out", type=Path, required=True)
         if name == "render":
@@ -188,14 +204,15 @@ def main():
     print(f"{d['title']} | {d['end']} frames @ {d['fps']} fps | "
           f"{d['width']}x{d['height']} | {len(d['shots'])} shots | {len(d['cues'])} cues")
     if args.cmd == "plan":
-        print("id\tstart\tend(excl)\tselected\tmin_take_frames")
+        print("id\tstart\tend(excl)\tselected\tmin_take_frames\tpre_roll\tpost_roll")
         for s in d["shots"]:
             print(s["id"], s["start_frame"], s["end_frame"], s["source_frames"],
-                  s["in_frame"] + s["source_frames"], sep="\t")
+                  s["in_frame"] + s["source_frames"] + s["post_roll"],
+                  s["pre_roll"], s["post_roll"], sep="\t")
         return
     from edit import check, render, verify
     if args.cmd == "check":
-        check(d)
+        check(d, scan=args.scan)
     elif args.cmd == "render":
         render(d, args.out.expanduser().resolve(), clips=args.clips)
     else:

@@ -40,7 +40,8 @@ def graph(plan, shot, args):
             print(f"{sid} 首图与目标比例相差超过 3%，请检查 H3 首帧拉伸")
         im.verify()
     image = "song2mv_" + digest(path.read_bytes()) + "." + ext
-    length = max(124, shot["in_frame"] + shot.get("source_frames", shot["frames"]) + args.handles)
+    required = shot["in_frame"] + shot.get("source_frames", shot["frames"]) + shot.get("post_roll", 0)
+    length = max(124, required + args.handles)
     length += (5 - length) % 17
     if length > 362:
         print(f"{sid} 共 {length} 帧，超过常用训练范围，请评估拆镜或显存")

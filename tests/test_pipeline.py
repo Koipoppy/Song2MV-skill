@@ -15,7 +15,7 @@ from PIL import Image
 SCRIPTS = Path(__file__).resolve().parents[1] / "song2mv" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from edit import check, render, verify
+from edit import check, render, timeline, verify
 from mv import frame, load_plan, read_cues
 
 
@@ -77,6 +77,90 @@ class Project(unittest.TestCase):
         with self.assertRaises(ValueError):
             render(d, self.dest)
 
+    def test_dissolve_and_review(self):
+        self.data["shots"][1]["dissolve_frames"] = 4
+        d = self.plan()
+        check(d, scan=True)
+        frames = [p[0, 0].tolist() for p in timeline(d)]
+        self.assertEqual(len(frames), 22)
+        self.assertEqual(frames[8], [210, 31, 30])
+        self.assertEqual(frames[13], [10, 54, 220])
+        for i in range(9, 14):
+            self.assertLess(frames[i][0], frames[i-1][0])
+            self.assertGreater(frames[i][2], frames[i-1][2])
+        render(d, self.dest, clips=True)
+        with (self.dest / "transitions.csv").open(encoding="utf-8-sig", newline="") as f:
+            self.assertEqual(list(csv.reader(f))[1:], [
+                ["01", "02", "00:00:00,375", "00:00:00,458", "00:00:00,542", "4", "24"]])
+        with (self.dest / "cuts.csv").open(encoding="utf-8-sig", newline="") as f:
+            self.assertEqual(list(csv.reader(f))[1:], [
+                ["01", "0", "11", "3", "14", "0", "0", "2"],
+                ["02", "11", "24", "2", "13", "2", "2", "0"]])
+        with av.open(str(self.dest / "master.mp4")) as c:
+            rgb = [f.to_ndarray(format="rgb24")[80, 160] for f in c.decode(video=0)]
+        self.assertEqual(len(rgb), 24)
+        self.assertTrue(all(55 < p[0] < 185 and 75 < p[2] < 200 for p in rgb[10:12]))
+        self.assertLess(rgb[22].max(), 5)
+        # A video take must use the same motion handles as a PNG sequence.
+        d["shots"][0].update(take=self.dest / "master.mp4", in_frame=0)
+        self.assertEqual(len(list(timeline(d))), 22)
+
+    def test_opening_then_lyric_across_dissolve(self):
+        from test_opening import FONT
+        if not FONT:
+            self.skipTest("No local test font")
+        text = "1\n00:00:00,375 --> 00:00:00,625\nWind\n"
+        (self.root / "song.srt").write_text(text, encoding="utf8")
+        self.data.update(lyrics="song.srt", font=str(FONT),
+                         opening=dict(title="River", title_font=str(FONT), body_font=str(FONT),
+                                      intro="Band", summary="A long walk", end="f9", fade_frames=0))
+        self.data["shots"][1]["dissolve_frames"] = 4
+        render(self.plan(), self.dest, clips=True)
+        self.assertEqual((self.dest / "lyrics.srt").read_text(encoding="utf-8-sig").strip(), text.strip())
+        with av.open(str(self.dest / "master.mp4")) as c:
+            pixels = [f.to_ndarray(format="gray") for f in c.decode(video=0)]
+        # Title on the left, then an independent centred lyric across the original cut.
+        self.assertGreater(pixels[8][105:, :100].max(), 195)
+        self.assertLess(pixels[9][105:, :100].max(), 145)
+        self.assertTrue(all(p[105:, 130:190].max() > 165 for p in pixels[9:15]))
+        self.assertLess(pixels[15][105:].max(), 145)
+        with av.open(str(self.dest / "clips/shot-01.mp4")) as c:
+            self.assertTrue(all(f.to_ndarray(format="gray")[105:].max() < 145
+                                for f in c.decode(video=0)))
+
+    def test_dissolve_motion_and_odd_chain(self):
+        # All sources share an advancing green channel. Repeats or shifts are visible.
+        self.data["shots"] = [
+            dict(id="a", at=0, take="a", in_frame=0),
+            dict(id="b", at="f6", take="b", in_frame=2, dissolve_frames=5),
+            dict(id="c", at="f11", take="a", in_frame=2, dissolve_frames=4)]
+        for name, offset in (("a", 0), ("b", 4)):
+            for i in range(16):
+                Image.new("RGB", (320, 160), (10, i + offset, 30)).save(
+                    self.root / name / f"frame_{i}.png")
+        # The two blends in b touch exactly, c starts on a different green phase.
+        d = self.plan()
+        result = [int(p[0, 0, 1]) for p in timeline(d)]
+        self.assertEqual(result[:9], list(range(9)))
+        self.assertEqual(result[13:], list(range(4, 13)))
+        self.data["shots"][2]["at"] = "f10"
+        with self.assertRaisesRegex(ValueError, "重叠"):
+            self.plan()
+
+    def test_dissolve_handles(self):
+        a, b = self.data["shots"]
+        for row, n in ((a, 2), (b, 1), (b, 6), (b, -2), (b, 2.5)):
+            row["dissolve_frames"] = n
+            with self.subTest(n=n), self.assertRaises(ValueError):
+                self.plan()
+            del row["dissolve_frames"]
+        b["dissolve_frames"] = 5
+        with self.assertRaisesRegex(ValueError, "至少 17 帧"):
+            check(self.plan())
+        b.update(at="f20", in_frame=2)
+        with self.assertRaisesRegex(ValueError, "有效画面"):
+            self.plan()
+
     def test_cues(self):
         lyrics = self.root / "timed.lrc"
         lyrics.write_text("[00:00.00][00:00.50]再见\n[00:00.75]\n", encoding="utf8")
@@ -125,6 +209,16 @@ class Project(unittest.TestCase):
         self.assertEqual((v["width"], v["height"], v["length"]), (320, 160, 124))
         self.assertFalse(any("upscale" in k.lower() for k in by_type))
         self.assertIn("SaveImage", by_type)
+
+    def test_h3_head_and_tail(self):
+        self.data["shots"][0]["in_frame"] = 109
+        self.data["shots"][1]["dissolve_frames"] = 4
+        self.plan()
+        subprocess.run([sys.executable, str(SCRIPTS / "comfy_i2v.py"), str(self.path),
+                        "--dry-run", "--shot", "01"], check=True)
+        graph, = (self.root / ".song2mv").glob("*.graph.json")
+        # 109 + 11 + 2 live frames + 4 spare = 126, rounded up to 17k + 5.
+        self.assertEqual(json.loads(graph.read_bytes())["7"]["inputs"]["length"], 141)
 
 
 if __name__ == "__main__":

@@ -29,6 +29,10 @@ if (-not (Test-Path (Join-Path $skills "song2mv"))) {
 
 > 用 $song2mv 重剪现有工程。第 6 镜的背影走得太快，第 9 镜交接道具时换了手。只修这两镜，保留其余剪辑和歌词时码。
 
+> 用 $song2mv 按这几页歌词和原唱做一部昭和电影质感的实拍风格 MV。从路人视角讲故事，核对婚俗和场景年代。片头把乐队介绍和歌词大意同时放在片名下方，不加阴影。让山茶花叠化到新娘脸上，保留原来的歌曲时码。
+
+[《鵜戸参り》案例](song2mv/references/period-film.md) 说明如何安排旁观者视角、考据民俗、设计实拍夜景、处理片头和独立封面。[剪辑清单](song2mv/references/project.md) 支持可选片头、指定剪口的定长叠化和逐镜运动检查，已有硬切工程可继续使用。
+
 [技能入口](song2mv/SKILL.md) 指导故事、考据和审片决策。[工程清单与命令](song2mv/references/project.md) 提供原创双镜示例和可独立运行的剪辑命令。已有 PNG 帧或视频即可离线剪片。歌词时码与原画需由创作者或代理准备，命令行不自动听写。
 
 [即梦原画](song2mv/references/art.md) 和 [本机 MiniMax H3](song2mv/references/comfyui.md) 是可选生成路径。即梦需要对应工具和账号，本机 H3 需要运行中的 ComfyUI 与匹配权重。仓库不包含歌曲、影视素材、字体、模型或登录凭据。

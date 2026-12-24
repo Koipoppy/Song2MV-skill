@@ -1,4 +1,4 @@
-"""Native-size hard cuts, optional fades, timed lyrics and an independent review pass."""
+"""Native-size edits with optional dissolves, titles, timed lyrics and shot review."""
 from __future__ import annotations
 
 import csv
@@ -7,7 +7,7 @@ import itertools
 import math
 import re
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from fractions import Fraction
 from pathlib import Path
 
@@ -16,6 +16,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from mv import stamp
+from mv_opening import prepare_opening
+from scan import summarize
 
 MOVIES = ("master.mp4", "review.mp4")
 
@@ -80,6 +82,39 @@ def frames(s, d):
                 raise ValueError(f"{s['id']} 原片不足，入点后需要 {count} 帧，实有 {used}")
 
 
+def extended(s):
+    """Extend the media read only. Nominal shot and lyric times stay fixed."""
+    return dict(s, in_frame=s["in_frame"] - s["pre_roll"],
+                source_frames=s["source_frames"] + s["pre_roll"] + s["post_roll"])
+
+
+def dissolve(left, right, position, length):
+    # Blend at frame centres. A gentle power curve keeps moonlit midtones visible.
+    u = (position + .5) / length
+    w = u * (.16 + .84 * u * (3 - 2*u))
+    x = (np.arange(256, dtype=np.float32) / 255) ** 1.32
+    lut = np.rint(255 * ((1-w)*x[:, None] + w*x[None, :]) ** (1/1.32)).astype(np.uint8)
+    return lut[left, right]
+
+
+def timeline(d):
+    """Stream the non-black picture in order, keeping at most two decoders open."""
+    shots = d["shots"]
+    with ExitStack() as stack:
+        previous = None
+        for i, s in enumerate(shots):
+            take = extended(s)
+            current = stack.enter_context(closing(frames(take, d)))
+            incoming = s["dissolve_frames"]
+            outgoing = shots[i+1]["dissolve_frames"] if i+1 < len(shots) else 0
+            for k in range(incoming):
+                yield dissolve(next(previous), next(current), k, incoming)
+            if previous is not None:
+                previous.close()
+            yield from itertools.islice(current, take["source_frames"] - incoming - outgoing)
+            previous = current
+
+
 def overlay(d, text, badge=False):
     """Rasterize once per cue, return a bounded RGB sprite and alpha mask."""
     w, h = d["width"], d["height"]
@@ -140,13 +175,16 @@ def prepare(d):
         badge(s, d)
     for _, _, text in d["cues"]:
         overlay(d, text)
+    return prepare_opening(d)
 
 
-def check(d):
+def check(d, scan=False):
     prepare(d)
     for s in d["shots"]:
-        count = sum(1 for _ in frames(s, d))
-        print(f"{s['id']} OK  {count} frames", flush=True)
+        take = extended(s)
+        source = frames(take, d)
+        summary = summarize(source, take["in_frame"]) if scan else f"{sum(1 for _ in source)} frames"
+        print(f"{s['id']} OK  {summary}", flush=True)
 
 
 def sound(d, dest):
@@ -192,8 +230,9 @@ def put(writer, rgb, fps, index, key):
     c.mux(v.encode(vf))
 
 
-def picture(d, folder, clips):
+def picture(d, folder, clips, opening=None):
     with ExitStack() as stack:
+        source = stack.enter_context(closing(timeline(d)))
         writers = [video_writer(stack, folder / f"v{i}.mp4", d, 12 + 2*i) for i in range(2)]
         if clips:
             (folder / "clips").mkdir()
@@ -204,7 +243,6 @@ def picture(d, folder, clips):
         for s in d["shots"]:
             print(f"Editing {s['id']} @ {stamp(s['start_frame'], d['fps'])}", flush=True)
             label = badge(s, d)
-            source = frames(s, d)
             if clips:
                 clip_stack = stack.enter_context(ExitStack())
                 path = folder / "clips" / f"shot-{s['id']}.mp4"
@@ -220,6 +258,8 @@ def picture(d, folder, clips):
                         rgb[:] = np.rint(rgb * np.float32(fade * fade * (3 - 2*fade)))
                 else:
                     rgb = np.zeros((d["height"], d["width"], 3), dtype=np.uint8)
+                if opening and opening[0] <= t < opening[1]:
+                    rgb = np.array(opening[2](Image.fromarray(rgb), t))
                 if active and t >= active[1]:
                     active = next(cue, None)
                     layer = None
@@ -230,7 +270,6 @@ def picture(d, folder, clips):
                     if i:
                         apply(rgb, label)
                     put(writer, rgb, d["fps"], t, t == s["start_frame"])
-            source.close()
             if clips:
                 clip[0].mux(clip[1].encode())
                 clip_stack.close()
@@ -305,22 +344,35 @@ def render(d, dest, clips=False):
 
     if dest.exists():
         raise ValueError(f"请选择尚不存在的新输出目录，保留已审版本 {dest}")
-    prepare(d)
+    opening = prepare(d)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
         folder = Path(temp)
         sound(d, folder / "song.m4a")
-        picture(d, folder, clips)
+        picture(d, folder, clips, opening)
         for i in range(2):
             mux(folder, d, i)
         verify(d, folder)
+        mixes = any(s["dissolve_frames"] for s in d["shots"])
         with (folder / "cuts.csv").open("w", encoding="utf-8-sig", newline="") as out:
             table = csv.writer(out)
             table.writerow(["id", "timeline_in", "timeline_out_exclusive", "source_in",
-                            "source_out_exclusive", "black_tail"])
+                            "source_out_exclusive", "black_tail"] +
+                           (["pre_handle", "post_handle"] if mixes else []))
             for s in d["shots"]:
                 table.writerow([s["id"], s["start_frame"], s["end_frame"], s["in_frame"],
-                                s["in_frame"]+s["source_frames"], s["frames"]-s["source_frames"]])
+                                s["in_frame"]+s["source_frames"], s["frames"]-s["source_frames"]] +
+                               ([s["pre_roll"], s["post_roll"]] if mixes else []))
+        if mixes:
+            with (folder / "transitions.csv").open("w", encoding="utf-8-sig", newline="") as out:
+                table = csv.writer(out)
+                table.writerow(["from", "to", "start", "middle", "end_exclusive", "frames", "fps"])
+                for a, b in zip(d["shots"], d["shots"][1:]):
+                    if b["dissolve_frames"]:
+                        cut = b["start_frame"]
+                        times = (cut - b["pre_roll"], cut, cut + a["post_roll"])
+                        table.writerow([a["id"], b["id"], *(stamp(t, d["fps"]) for t in times),
+                                        b["dissolve_frames"], d["fps"]])
         if d["cues"]:
             lines = [f"{i}\n{stamp(a, d['fps'])} --> {stamp(b, d['fps'])}\n{text}\n\n"
                      for i, (a, b, text) in enumerate(d["cues"], 1)]

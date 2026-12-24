@@ -48,6 +48,8 @@ def build_review(plan, video: Path, target: Path):
                               desc=shot["description"], take=link, src=shot["in_frame"],
                               count=shot.get("source_frames", shot["frames"]),
                               img=_thumbnail(movie, stream, shot, fps)))
+            if shot.get("dissolve_frames"):
+                shots[-1]["mix"] = shot["dissolve_frames"]
     data = dict(title=plan["title"], fps=fps, video=quote(video.name), shots=shots)
     # A retake can have identical cut times. Keep its notes separate on the same origin.
     identity = hashlib.sha256(json.dumps(data, sort_keys=True).encode())
@@ -85,6 +87,7 @@ main{display:grid;grid-template-columns:minmax(0,1fr) minmax(320px,27%);gap:28px
 video,#still{width:100%;max-height:57vh;background:black;object-fit:contain;border-radius:6px;vertical-align:top}
 video{cursor:pointer}video:fullscreen{max-height:none}
 #controls{margin:14px 0}.seek{flex-wrap:nowrap}
+#mixes:not(:empty){margin-top:10px}
 #range{flex:1;min-width:0}#clock{font-size:16px;color:var(--ink)}
 .seek+div{margin-top:10px}#loop{vertical-align:middle}
 #editor{margin-top:16px;padding-top:14px;border-top:1px solid var(--rule)}
@@ -121,6 +124,7 @@ textarea{width:100%;resize:vertical;min-height:94px;padding:10px 14px;margin-top
      <label><input type="checkbox" id="loop"> 循环本镜</label></div>
     <div class="row"><button id="prev">上一帧</button><button id="step">下一帧</button></div>
    </div>
+   <div class="row" id="mixes"></div>
   </div>
   <div id="editor">
    <div class="row spread"><b id="active"></b><time id="span"></time></div>
@@ -199,6 +203,16 @@ function unavailable(){
  $('still').hidden=$('warning').hidden=false;
 }
 shots.forEach((s,i)=>{
+ if(s.mix){
+  const jumpMix=document.createElement('button');
+  jumpMix.textContent='叠化 '+shots[i-1].id+' → '+s.id+' · '+s.mix+' 帧';
+  jumpMix.onclick=()=>{
+   $('loop').checked=false;
+   seek(s.a-Math.max(3*fps,Math.floor(s.mix/2)));
+   if(!offline)play();
+  };
+  $('mixes').appendChild(jumpMix);
+ }
  const b=document.createElement('button');b.className='card';
  b.innerHTML='<img alt=""><span><time></time><strong></strong><em></em></span>';
  b.querySelector('img').src=s.img;b.querySelector('time').textContent=stamp(s.a);
