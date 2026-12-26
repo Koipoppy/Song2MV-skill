@@ -8,7 +8,7 @@ from mv import frame, integer
 SCALE = 4
 
 
-def _ink(name, text, font, width):
+def _ink(name, text, font, width, *, stroke_width=0):
     if not isinstance(text, str) or not text.strip() or text.splitlines() != [text]:
         raise ValueError(f"opening.{name} 必须是非空单行文字")
     missing = bytes(font.getmask("\uffff"))
@@ -20,7 +20,7 @@ def _ink(name, text, font, width):
         if not ch.isspace() and bytes(font.getmask(ch)) == missing:
             raise ValueError(f"opening.{name} 字体缺字 {ch!r}，请更换字体或检查字体索引")
         x = round(pen)
-        a, b, c, d = font.getbbox(ch, anchor="ls")
+        a, b, c, d = font.getbbox(ch, anchor="ls", stroke_width=stroke_width)
         left, top = min(left, x + a), min(top, b)
         right, bottom = max(right, x + c), max(bottom, d)
         if right - left > width * SCALE + 2 * font.size:
@@ -30,7 +30,8 @@ def _ink(name, text, font, width):
     mask = Image.new("L", (right - left, bottom - top))
     draw = ImageDraw.Draw(mask)
     for x, ch in glyphs:
-        draw.text((x - left, -top), ch, fill=255, font=font, anchor="ls")
+        draw.text((x - left, -top), ch, fill=255, font=font, anchor="ls",
+                  stroke_width=stroke_width, stroke_fill=255)
     bounds = mask.getbbox()
     if not bounds:
         raise ValueError(f"opening.{name} 未显示任何文字，请检查字体和内容")

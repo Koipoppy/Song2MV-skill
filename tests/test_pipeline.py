@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from unittest.mock import patch
 
 import av
 import numpy as np
@@ -15,6 +16,7 @@ from PIL import Image
 SCRIPTS = Path(__file__).resolve().parents[1] / "song2mv" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+import comfy_i2v
 from edit import check, render, timeline, verify
 from mv import frame, load_plan, read_cues
 
@@ -182,6 +184,54 @@ class Project(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "审片编号"):
             verify(d, self.dest)
 
+    def test_compare_retakes(self):
+        from compare import build
+        old, new = self.root / "原版 #1", self.root / "new"
+        self.data["shots"][1]["dissolve_frames"] = 4
+        render(self.plan(), old)
+        self.data["shots"][0].update(in_frame=1, take="b", description="车窗")
+        render(self.plan(), new)
+        out = self.root / "review" / "pair.html"
+        pair = (self.path, old, new, "01")
+        with self.assertRaisesRegex(ValueError, "修订范围"):
+            build([(self.path, old, new, "02")], out)
+        for ids in ("1", "01,01", "01,03"):
+            with self.assertRaisesRegex(ValueError, "镜号"):
+                build([(self.path, old, new, ids)], out)
+        self.assertFalse(out.exists())
+        build([pair], out)
+        html = out.read_text("utf8")
+        self.assertIn("%20%231/review.mp4", html)
+        self.assertIn("../new/review.mp4", html)
+        self.assertNotIn(str(self.root), html)
+        self.assertNotIn("渡口</script>", html)
+        self.assertIn("车窗", html)
+        with self.assertRaises(ValueError):
+            build([pair], out)
+        self.assertEqual(out.read_text("utf8"), html)
+        bad = self.root / "bad.html"
+        self.data["shots"][1]["dissolve_frames"] = 2
+        self.plan()
+        with self.assertRaisesRegex(ValueError, "叠化"):
+            build([pair], bad)
+        self.data["shots"][1]["dissolve_frames"] = 4
+        self.plan()
+        (new / "lyrics.srt").write_text("1\n00:00:00,000 --> 00:00:00,500\n改词\n", encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "字幕"):
+            build([pair], bad)
+        self.assertFalse(bad.exists())
+
+    def test_compare_rejects_different_recording_of_same_length(self):
+        from compare import build
+        render(self.plan(), self.dest)
+        with wave.open(str(self.root / "other.wav"), "wb") as f:
+            f.setparams((1, 2, 48000, 0, "NONE", "NONE"))
+            f.writeframes(bytes(self.samples * 2))
+        self.data["audio"] = "other.wav"
+        render(self.plan(), self.root / "new")
+        with self.assertRaisesRegex(ValueError, "音轨"):
+            build([(self.path, self.dest, self.root / "new", "02")], self.root / "pair.html")
+
     def test_invalid_edits(self):
         d = self.plan()
         d["width"] *= 2
@@ -207,8 +257,71 @@ class Project(unittest.TestCase):
         by_type = {n["class_type"]: n["inputs"] for n in nodes.values()}
         v = by_type["MiniMaxH3ImageToVideo"]
         self.assertEqual((v["width"], v["height"], v["length"]), (320, 160, 124))
+        self.assertNotIn("last_frame", v)
+        self.assertNotIn("15", nodes)
         self.assertFalse(any("upscale" in k.lower() for k in by_type))
         self.assertIn("SaveImage", by_type)
+
+    def test_h3_last_image(self):
+        row = self.data["shots"][0]
+        row.update(last_image="b/frame_0.png", take="retake")
+        self.plan()
+        argv = ["comfy_i2v.py", str(self.path), "--shot", "01", "--dry-run"]
+        with patch.object(sys, "argv", argv):
+            comfy_i2v.main()
+        path, = (self.root / ".song2mv").glob("*.graph.json")
+        g = json.loads(path.read_bytes())
+        self.assertEqual(g["7"]["inputs"]["last_frame"], ["15", 0])
+        self.assertEqual(g["15"]["class_type"], "LoadImage")
+        uploaded, requests = [], []
+
+        def call(endpoint, body=None, *args):
+            if endpoint == "object_info":
+                info = {n["class_type"]: {"input": {"required": {}}} for n in g.values()}
+                info["MiniMaxH3ImageToVideo"]["input"]["optional"] = {"last_frame": ["IMAGE"]}
+                return info
+            if endpoint == "upload/image":
+                node = ("1", "15")[len(uploaded)]
+                filename = g[node]["inputs"]["image"]
+                self.assertIn(filename.encode(), body)
+                uploaded.append(body)
+                return {"name": filename}
+            if endpoint == "prompt":
+                requests.append(json.loads(body))
+                return requests[-1]
+            self.assertEqual(endpoint, "history/" + requests[0]["prompt_id"])
+            raise TimeoutError("模拟查询中断")
+
+        argv[-1] = "--run"
+        with patch.object(sys, "argv", argv), patch.object(comfy_i2v.LocalAPI, "call", side_effect=call):
+            for _ in range(2):
+                with self.assertRaises(TimeoutError):
+                    comfy_i2v.main()
+            self.assertEqual(len(requests), 1)
+            self.assertIn((self.root / row["image"]).read_bytes(), uploaded[0])
+            self.assertIn((self.root / row["last_image"]).read_bytes(), uploaded[1])
+            row["last_image"] = "b/frame_1.png"
+            self.plan()
+            with self.assertRaisesRegex(ValueError, "新的 take"):
+                comfy_i2v.main()
+            Image.new("RGB", (64, 64)).save(self.root / row["last_image"])
+            with self.assertRaisesRegex(ValueError, "尾图.*小于"):
+                comfy_i2v.main()
+
+    def test_h3_preflight_mixed_batch(self):
+        self.data["shots"][1].update(image="b/frame_1.png", last_image="b/frame_2.png", motion="抬手")
+        self.plan()
+        with patch.object(sys, "argv", ["comfy_i2v.py", str(self.path), "--dry-run"]):
+            comfy_i2v.main()
+        graph = next((self.root / ".song2mv").glob("01-*.graph.json"))
+        info = {n["class_type"]: {"input": {"required": {}}}
+                for n in json.loads(graph.read_bytes()).values()}
+        for mode in ("--check", "--run"):
+            with patch.object(sys, "argv", ["comfy_i2v.py", str(self.path), mode]), \
+                    patch.object(comfy_i2v.LocalAPI, "call", return_value=info) as call:
+                with self.assertRaisesRegex(ValueError, "last_frame"):
+                    comfy_i2v.main()
+                call.assert_called_once_with("object_info")
 
     def test_h3_head_and_tail(self):
         self.data["shots"][0]["in_frame"] = 109

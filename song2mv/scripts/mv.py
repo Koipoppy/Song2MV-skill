@@ -148,6 +148,7 @@ def load_plan(path):
         s = dict(id=sid, start_frame=start, in_frame=integer(row["in_frame"], "in_frame"),
                  dissolve_frames=n, pre_roll=n // 2, post_roll=0,
                  image=local(row["image"]) if row.get("image") else None,
+                 last_image=local(row["last_image"]) if row.get("last_image") else None,
                  take=local(row["take"]), motion=str(row.get("motion", "")),
                  description=str(row.get("description", "")))
         if s["in_frame"] < s["pre_roll"]:

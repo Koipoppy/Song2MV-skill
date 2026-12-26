@@ -21,6 +21,20 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def image_name(path, w, h, label):
+    data = path.read_bytes()
+    with Image.open(io.BytesIO(data)) as im:
+        if im.format not in {"JPEG", "PNG", "WEBP"} or getattr(im, "is_animated", False):
+            raise ValueError(f"{label} 需要静态 PNG、JPEG 或 WebP")
+        ext = im.format.lower()
+        if im.width < w or im.height < h:
+            raise ValueError(f"{label} {im.size} 小于目标画幅，请先准备高清原画")
+        if abs(im.width * h / (im.height * w) - 1) > .03:
+            print(f"{label}与目标比例相差超过 3%，请检查画面拉伸")
+        im.verify()
+    return "song2mv_" + digest(data) + "." + ext
+
+
 def graph(plan, shot, args):
     sid, path = shot["id"], shot["image"]
     if not path or not shot["motion"].strip():
@@ -30,16 +44,6 @@ def graph(plan, shot, args):
     w, h = plan["width"], plan["height"]
     if plan["fps"] != 24 or w % 32 or h % 32:
         raise ValueError("此 H3 工作流使用 24 fps，宽高均需为 32 的倍数")
-    with Image.open(path) as im:
-        if im.format not in {"JPEG", "PNG", "WEBP"} or getattr(im, "is_animated", False):
-            raise ValueError(f"{sid} 需要静态 PNG、JPEG 或 WebP")
-        ext = im.format.lower()
-        if im.width < w or im.height < h:
-            raise ValueError(f"{sid} 首图 {im.size} 小于目标画幅，请先准备高清原画")
-        if abs(im.width * h / (im.height * w) - 1) > .03:
-            print(f"{sid} 首图与目标比例相差超过 3%，请检查 H3 首帧拉伸")
-        im.verify()
-    image = "song2mv_" + digest(path.read_bytes()) + "." + ext
     required = shot["in_frame"] + shot.get("source_frames", shot["frames"]) + shot.get("post_roll", 0)
     length = max(124, required + args.handles)
     length += (5 - length) % 17
@@ -52,7 +56,7 @@ def graph(plan, shot, args):
         g[key] = dict(class_type=kind, inputs=inputs)
         return [key, 0]
 
-    first = node("1", "LoadImage", image=image)
+    first = node("1", "LoadImage", image=image_name(path, w, h, f"{sid} 首图"))
     model = node("2", "UNETLoader", weight_dtype="default", unet_name=args.unet)
     model = node("3", "LoraLoaderModelOnly", model=model, strength_model=1.0, lora_name=args.lora)
     if args.spark:
@@ -64,6 +68,9 @@ def graph(plan, shot, args):
     vae = node("6", "VAELoader", vae_name=args.vae)
     cond = node("7", "MiniMaxH3ImageToVideo", clip=clip, vae=vae, first_frame=first,
                 prompt=shot["motion"], width=w, height=h, length=length)
+    if shot.get("last_image"):
+        last = image_name(shot["last_image"], w, h, f"{sid} 尾图")
+        g["7"]["inputs"]["last_frame"] = node("15", "LoadImage", image=last)
     noise = node("8", "RandomNoise", noise_seed=seed)
     guide = node("9", "BasicGuider", model=model, conditioning=cond)
     sampler = node("10", "KSamplerSelect", sampler_name="res_multistep")
@@ -97,14 +104,23 @@ class LocalAPI:
         finally:
             conn.close()
 
-    def check(self, g):
-        info = self.call("object_info")
+    def check(self, g, info=None):
+        if info is None:
+            info = self.call("object_info")
         missing = sorted({n["class_type"] for n in g.values()} - info.keys())
         if missing:
             raise ValueError("缺少 ComfyUI 节点 " + ", ".join(missing))
         for n in g.values():
             cls = n["class_type"]
-            required = info[cls]["input"]["required"]
+            inputs = info[cls]["input"]
+            required = inputs["required"]
+            if cls == "MiniMaxH3ImageToVideo":
+                if "last_frame" in n["inputs"]:
+                    spec = required.get("last_frame") or inputs.get("optional", {}).get("last_frame")
+                    if not spec or spec[0] != "IMAGE":
+                        raise ValueError(f"本机 {cls} 不支持 last_frame 尾图输入")
+                elif "last_frame" in required:
+                    raise ValueError(f"本机 {cls} 要求尾图，请填写 last_image")
             for key, val in n["inputs"].items():
                 if key == "image" or key not in required or not isinstance(val, str):
                     continue
@@ -119,14 +135,14 @@ class LocalAPI:
     def upload(self, path, name):
         data = path.read_bytes()
         if name.split(".")[0] != "song2mv_" + digest(data):
-            raise ValueError(f"首图已变化，请重新检查 {path}")
+            raise ValueError(f"原画已变化，请重新检查 {path}")
         boundary = uuid.uuid4().hex
         header = (f'--{boundary}\r\nContent-Disposition: form-data; name="image"; '
                   f'filename="{name}"\r\nContent-Type: application/octet-stream\r\n\r\n')
         body = header.encode() + data + f"\r\n--{boundary}--\r\n".encode()
         result = self.call("upload/image", body, "multipart/form-data; boundary=" + boundary)
         if result["name"] != name or result.get("subfolder"):
-            raise RuntimeError(f"首图在 ComfyUI 中发生命名冲突，请检查 {name}")
+            raise RuntimeError(f"原画在 ComfyUI 中发生命名冲突，请检查 {name}")
 
 
 def wait(api, pid, timeout):
@@ -155,6 +171,8 @@ def run(shot, g, args, api):
         if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
             raise ValueError(f"{sid} 已有素材，拒绝覆盖 {dest}")
         api.upload(shot["image"], g["1"]["inputs"]["image"])
+        if "15" in g and g["15"]["inputs"]["image"] != g["1"]["inputs"]["image"]:
+            api.upload(shot["last_image"], g["15"]["inputs"]["image"])
         pid = str(uuid.uuid4())
         dest.parent.mkdir(parents=True, exist_ok=True)
         # 先记录本次唯一请求号。提交时若连接中断，下一次只查历史。
@@ -198,7 +216,7 @@ def main():
     p.add_argument("plan", type=Path)
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true", help="只在项目内记录 API 工作流")
-    mode.add_argument("--check", action="store_true", help="只检查本机节点和权重名称")
+    mode.add_argument("--check", action="store_true", help="只检查本机节点、尾图支持和权重名称")
     mode.add_argument("--run", action="store_true", help="逐镜提交并接收帧序列")
     p.add_argument("--shot", action="append", help="镜号，可重复，省略则处理全部")
     p.add_argument("--url", default="http://127.0.0.1:8188")
@@ -222,7 +240,9 @@ def main():
         p.error("每镜应有独立的 take 目录")
     jobs = [(s, graph(plan, s, args)) for s in shots]
     if not args.dry_run:
-        api.check(jobs[0][1])
+        info = api.call("object_info")
+        for _, g in jobs:
+            api.check(g, info)
         print("本机节点及模型名称检查通过")
     if args.check:
         return

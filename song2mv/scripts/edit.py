@@ -297,6 +297,18 @@ def mux(folder, d, i):
             dest.mux(p)
 
 
+def verify_audio(left, right):
+    """Require the same encoded song and timing, including the final short packet."""
+    def track(c):
+        for p in packets(c, c.streams.audio[0]):
+            yield p.pts * p.time_base, p.duration * p.time_base, bytes(p)
+
+    if len(left.streams.audio) != 1 or len(right.streams.audio) != 1:
+        raise ValueError("两版各需一条音轨")
+    if any(a != b for a, b in itertools.zip_longest(track(left), track(right))):
+        raise ValueError("两版音轨不一致")
+
+
 def verify(d, folder):
     with ExitStack() as stack:
         files = [stack.enter_context(av.open(str(folder / name))) for name in MOVIES]
@@ -331,11 +343,7 @@ def verify(d, folder):
         if any(next(it, None) is not None for it in streams):
             raise ValueError("帧数超过时间线")
     with av.open(str(folder / MOVIES[0])) as left, av.open(str(folder / MOVIES[1])) as right:
-        def track(c):
-            for p in packets(c, c.streams.audio[0]):
-                yield p.pts * p.time_base, p.duration * p.time_base, bytes(p)
-        if any(a != b for a, b in itertools.zip_longest(track(left), track(right))):
-            raise ValueError("两版音轨不一致")
+        verify_audio(left, right)
     print(f"Verified {d['end']} frames per version, {len(d['shots'])} cuts incl. first, matching audio")
 
 

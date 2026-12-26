@@ -46,6 +46,8 @@ def main():
     modes.add_argument("--lettering", type=Path, help="transparent title artwork")
     modes.add_argument("--font", type=Path)
     parser.add_argument("--title")
+    parser.add_argument("--embolden", type=float, default=0,
+                        help="extra stroke thickness in em, for --font only (e.g. 0.024)")
     parser.add_argument("--width", type=float, default=.42)
     parser.add_argument("--color", required=True, help="RRGGBB")
     args = parser.parse_args()
@@ -53,6 +55,10 @@ def main():
         parser.error("输出必须为新的 PNG 文件")
     if bool(args.font) != bool(args.title):
         parser.error("--font 与 --title 配套使用，透明字层只需 --lettering")
+    if args.lettering and args.embolden:
+        parser.error("--embolden 只用于 --font，透明字层保留原字重")
+    if not 0 <= args.embolden <= .06:
+        parser.error("--embolden 须在 0 至 0.06 之间，单位为 em")
     try:
         color = tuple(bytes.fromhex(args.color.removeprefix("#")))
         if len(color) != 3:
@@ -66,7 +72,10 @@ def main():
         else:
             with args.font.open("rb") as source:
                 font = ImageFont.truetype(source, 192 * SCALE)
-            mask = _ink("title", args.title, font, 192 * (len(args.title) + 1))
+            # Expand both sides at the oversampled font size before measuring the title.
+            stroke = round(font.size * args.embolden / 2)
+            mask = _ink("title", args.title, font, 192 * (len(args.title) + 1),
+                        stroke_width=stroke)
         result = compose(base, mask, color, args.width)
         with args.output.open("xb") as out:
             result.save(out, format="PNG", icc_profile=base.info.get("icc_profile"))

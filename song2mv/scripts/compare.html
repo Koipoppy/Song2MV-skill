@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MV 修订对照</title>
+<style>
+:root{color-scheme:dark;--gold:#ffcf89;--muted:#b9c5c9;--line:#3a474c}
+*{box-sizing:border-box}
+body{background:#151a1d;color:#f6f2e9;max-width:1840px;margin:auto;padding:2.6vh 3vw;font:15px/1.55 system-ui,sans-serif;overflow-wrap:anywhere}
+h1,h2{font:600 clamp(20px,2vw,30px)/1.3 Georgia,SimSun,serif;margin:0}
+header,.line,footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{border-bottom:1px solid var(--line);padding-bottom:2vh}
+main{display:grid;grid-template-columns:clamp(172px,18vw,260px) 1fr;gap:2.4vw;margin-top:3vh}
+nav{max-height:81vh;overflow:auto;border-right:1px solid var(--line);padding-right:1vw}
+nav strong{display:block;padding:14px 4px 6px}nav strong:first-child{padding-top:0}
+button,input{font:inherit;cursor:pointer;color:inherit;accent-color:var(--gold)}
+button{border:1px solid #526066;border-radius:5px;background:none;padding:.4em .85em}
+nav button{display:flex;gap:10px;width:100%;font-size:14px;padding:.4em .6em;text-align:left;border:0}
+nav span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+time,code,small,nav button,figcaption{color:var(--muted)}
+time{font:14px Consolas,monospace;white-space:nowrap}
+a,button[aria-current=true],button[aria-current=true] code,figure:last-child figcaption{color:var(--gold)}
+button:hover,button[aria-current=true]{background:#333d41}
+button:disabled{opacity:.4;cursor:default}
+section,figure,#pos{min-width:0}a{white-space:nowrap}
+#views{display:grid;grid-template-columns:1fr 1fr;gap:1vw;margin:2vh 0}
+figure{margin:0}figcaption{font-size:14px;margin-bottom:6px}
+video{display:block;background:#080b0d;width:100%;max-height:55vh;object-fit:contain;cursor:pointer}
+#pos{width:100%}footer{justify-content:flex-start;flex-wrap:wrap;margin-top:16px}footer small{margin-left:auto}
+#go{background:var(--gold);color:#15222a;font-weight:600;border:0;min-width:104px}
+#err{color:#ffad96}
+@media(max-width:840px){main{display:flex;flex-direction:column-reverse}nav{max-height:none;border:0}nav button{display:inline-flex;max-width:100%;width:auto}footer small{display:none}footer{gap:6px}button{padding:.4em .6em}}
+</style>
+<header><h1>修订对照</h1><small id="count"></small></header>
+<main>
+<nav aria-label="修订镜头"></nav>
+<section>
+<div class="line"><h2 id="title"></h2><a id="notes" target="_blank" rel="noopener">本曲审片页 ↗</a></div>
+<div id="views">
+<figure><figcaption>修订前</figcaption><video muted playsinline preload="auto"></video></figure>
+<figure><figcaption>修订版　·　原声</figcaption><video playsinline preload="auto"></video></figure>
+</div>
+<div class="line"><time id="now"></time><input id="pos" type="range" step="1" aria-label="对照帧"><time id="end"></time></div>
+<footer>
+<button id="go">播放对照</button><button id="repeat">重看</button><button id="prev">上一镜</button><button id="next">下一镜</button>
+<label><input id="context" type="checkbox"> 前后各看一秒</label><small>空格 播放或暂停　·　← → 逐帧</small>
+</footer>
+<p id="desc"></p><p id="err" role="alert"></p>
+</section>
+</main>
+<script>
+const songs=@DATA@;
+const $=id=>document.getElementById(id), nav=document.querySelector('nav'), bar=$('pos');
+const films=[...document.querySelectorAll('video')], [old,cur]=films, list=[];
+let index,lo,hi,fps,generation=0,playing=false;
+function stamp(f){
+  return [Math.floor(f/fps/60),Math.floor(f/fps)%60,f%fps].map(x=>String(x).padStart(2,'0')).join(':');
+}
+function display(f){bar.value=f;$('now').textContent=stamp(f)}
+function seek(f){
+  f=Math.max(lo,Math.min(f,hi));
+  for(const v of films)v.currentTime=(f+.1)/fps;
+  display(f);
+}
+function stop(){
+  generation++;playing=false;
+  for(const v of films)v.pause();
+  $('go').textContent='播放对照';
+}
+function fail(){stop();$('err').textContent='无法播放。请核对两版 review.mp4 的相对路径和浏览器解码支持。'}
+async function toggle(){
+  if(playing){stop();seek(+bar.value);return}
+  if(+bar.value===hi)seek(lo);
+  const id=++generation;
+  playing=true;$('go').textContent='暂停';old.muted=true;
+  try{await Promise.all(films.map(v=>v.play()))}catch(e){if(id===generation)fail();return}
+  function tick(){
+    if(id!==generation)return;
+    const f=Math.floor(cur.currentTime*fps);
+    if(f>=hi||cur.ended){stop();seek(hi);return}
+    if(!old.seeking&&!cur.seeking&&Math.abs(old.currentTime-cur.currentTime)>1.5/fps)old.currentTime=cur.currentTime;
+    display(f);requestAnimationFrame(tick);
+  }
+  tick();
+}
+function select(i){
+  stop();index=i;
+  const {song,shot,button}=list[i];
+  $('err').textContent='';fps=song.fps;
+  const extra=$('context').checked?fps:0;
+  lo=Math.max(0,shot.a-extra);hi=Math.min(song.end,shot.b+extra)-1;
+  bar.min=lo;bar.max=hi;$('end').textContent=stamp(hi);
+  $('notes').hidden=!song.notes;if(song.notes)$('notes').href=song.notes;
+  $('title').textContent=song.title+'　'+shot.id;
+  $('desc').textContent=shot.desc;
+  $('prev').disabled=i===0;$('next').disabled=i===list.length-1;
+  for(const entry of list)entry.button.setAttribute('aria-current',String(entry.button===button));
+  if(nav.scrollHeight>nav.clientHeight)button.scrollIntoView({block:'nearest'});
+  films.forEach((v,k)=>{if(v.getAttribute('src')!==song.urls[k])v.src=song.urls[k]});
+  seek(lo);
+}
+for(const song of songs){
+  const h=document.createElement('strong');h.textContent=song.title;nav.append(h);
+  for(const shot of song.shots){
+    const button=document.createElement('button'),n=list.length;
+    const code=document.createElement('code'),label=document.createElement('span');
+    code.textContent=shot.id;label.textContent=shot.desc;
+    button.append(code,label);button.onclick=()=>select(n);nav.append(button);
+    list.push({button,song,shot});
+  }
+}
+$('count').textContent=songs.length+' 首歌曲　/　'+list.length+' 个镜头';
+films.forEach(v=>{v.onclick=toggle;v.onerror=fail});
+$('go').onclick=toggle;$('repeat').onclick=()=>{stop();seek(lo);toggle()};
+$('prev').onclick=()=>select(index-1);$('next').onclick=()=>select(index+1);
+$('context').onchange=()=>select(index);
+bar.oninput=()=>{stop();seek(+bar.value)};
+document.onkeydown=e=>{
+  if(e.altKey||e.ctrlKey||e.metaKey)return;
+  if(e.code==='Space'&&e.target.type!=='checkbox'){e.preventDefault();toggle()}
+  if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();stop();seek(+bar.value+(e.key==='ArrowLeft'?-1:1))}
+};
+select(0);
+</script></html>
